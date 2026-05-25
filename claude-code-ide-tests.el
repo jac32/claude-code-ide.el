@@ -434,13 +434,17 @@ have completed before cleanup.  Waits up to 5 seconds."
         (prompted-string nil)
         (sent-string nil)
         (sent-return nil))
-    ;; Mock read-string to return our test prompt
+    ;; Mock read-string to return our test prompt, and resolve the target
+    ;; Claude buffer to a known fixture buffer. send-prompt no longer relies
+    ;; on `--get-buffer-name'; it routes via `--resolve-instance-buffer'.
     (cl-letf (((symbol-function 'read-string)
                (lambda (prompt &rest _)
                  (setq prompted-string prompt)
                  test-prompt))
-              ((symbol-function 'claude-code-ide--get-buffer-name)
-               (lambda () "*test-claude-buffer*"))
+              ((symbol-function 'claude-code-ide--resolve-instance-buffer)
+               (lambda (&rest _)
+                 (or (get-buffer "*test-claude-buffer*")
+                     (user-error "No Claude Code session for this project"))))
               ((symbol-function 'claude-code-ide--terminal-send-string)
                (lambda (str) (setq sent-string str)))
               ((symbol-function 'claude-code-ide--terminal-send-return)
@@ -2241,6 +2245,109 @@ have completed before cleanup.  Waits up to 5 seconds."
 (provide 'claude-code-ide-tests)
 
 ;; Local Variables:
+;;; Multi-instance support tests
+
+(ert-deftest claude-code-ide-test-default-buffer-name-discriminator ()
+  "Plain working-dir keys render as before; discriminated keys show #suffix."
+  (should (equal (claude-code-ide--default-buffer-name "/tmp/proj/")
+                 "*claude-code[proj]*"))
+  (should (equal (claude-code-ide--default-buffer-name "/tmp/proj/#2")
+                 "*claude-code[proj#2]*"))
+  (should (equal (claude-code-ide--default-buffer-name "/tmp/proj/#fix-bug")
+                 "*claude-code[proj#fix-bug]*")))
+
+(ert-deftest claude-code-ide-test-working-dir-of-key ()
+  "Discriminator suffix is correctly stripped; plain keys are unchanged."
+  (should (equal (claude-code-ide--working-dir-of-key "/tmp/proj/")
+                 "/tmp/proj/"))
+  (should (equal (claude-code-ide--working-dir-of-key "/tmp/proj/#2")
+                 "/tmp/proj/"))
+  (should (equal (claude-code-ide--working-dir-of-key "/tmp/proj/#fix-bug")
+                 "/tmp/proj/")))
+
+(ert-deftest claude-code-ide-test-session-key-for-new ()
+  "First instance gets the bare dir; subsequent get auto-numbered or labeled."
+  (claude-code-ide-tests--clear-processes)
+  (unwind-protect
+      (let ((wd "/tmp/myproj/"))
+        ;; No existing instances → key is the working dir itself
+        (should (equal (claude-code-ide--session-key-for-new wd)
+                       (expand-file-name wd)))
+        ;; Register one
+        (puthash (expand-file-name wd) 'fake-process claude-code-ide--processes)
+        (should (equal (claude-code-ide--session-key-for-new wd)
+                       (concat (directory-file-name (expand-file-name wd)) "/#2")))
+        ;; With a label
+        (should (equal (claude-code-ide--session-key-for-new wd "fix-bug")
+                       (concat (directory-file-name (expand-file-name wd))
+                               "/#fix-bug"))))
+    (claude-code-ide-tests--clear-processes)))
+
+(ert-deftest claude-code-ide-test-keys-for-working-dir ()
+  "Every registered key whose stripped form equals WD is returned."
+  (claude-code-ide-tests--clear-processes)
+  (unwind-protect
+      (let* ((wd (file-name-as-directory (expand-file-name "/tmp/multi/"))))
+        (puthash wd 'p1 claude-code-ide--processes)
+        (puthash (concat (directory-file-name wd) "/#2")
+                 'p2 claude-code-ide--processes)
+        (puthash (concat (directory-file-name wd) "/#feature")
+                 'p3 claude-code-ide--processes)
+        ;; Unrelated project key must not match
+        (puthash (file-name-as-directory (expand-file-name "/tmp/other/"))
+                 'p4 claude-code-ide--processes)
+        (let ((keys (claude-code-ide--keys-for-working-dir wd)))
+          (should (= 3 (length keys)))
+          (should (member wd keys))))
+    (claude-code-ide-tests--clear-processes)))
+
+(ert-deftest claude-code-ide-test-resolve-instance-buffer-cardinality ()
+  "Resolver returns the lone buffer with 1 key; errors with 0 unless noerror."
+  (claude-code-ide-tests--clear-processes)
+  (unwind-protect
+      (let* ((wd (file-name-as-directory (make-temp-file "ccide-resolve-" t)))
+             (default-directory wd))
+        (cl-letf (((symbol-function 'claude-code-ide--get-working-directory)
+                   (lambda () wd)))
+          ;; 0 keys → user-error, or nil with noerror
+          (should-error (claude-code-ide--resolve-instance-buffer)
+                        :type 'user-error)
+          (should (null (claude-code-ide--resolve-instance-buffer nil t)))
+          ;; 1 key → buffer returned silently (no completing-read prompt)
+          (let ((buf (generate-new-buffer (claude-code-ide--default-buffer-name wd))))
+            (unwind-protect
+                (progn
+                  (puthash wd 'p1 claude-code-ide--processes)
+                  (should (eq buf (claude-code-ide--resolve-instance-buffer))))
+              (kill-buffer buf)))))
+    (claude-code-ide-tests--clear-processes)))
+
+(ert-deftest claude-code-ide-test-mcp-sessions-for-project ()
+  "Multiple sessions sharing one project-dir are all discoverable."
+  (when (boundp 'claude-code-ide-mcp--sessions)
+    (clrhash claude-code-ide-mcp--sessions)
+    (unwind-protect
+        (let* ((pd "/tmp/multi-mcp/")
+               (s1 (make-claude-code-ide-mcp-session
+                    :project-dir pd :session-key pd))
+               (s2 (make-claude-code-ide-mcp-session
+                    :project-dir pd
+                    :session-key (concat (directory-file-name pd) "/#2"))))
+          (puthash (claude-code-ide-mcp-session-session-key s1)
+                   s1 claude-code-ide-mcp--sessions)
+          (puthash (claude-code-ide-mcp-session-session-key s2)
+                   s2 claude-code-ide-mcp--sessions)
+          (let ((sessions (claude-code-ide-mcp--sessions-for-project pd)))
+            (should (= 2 (length sessions)))
+            (should (memq s1 sessions))
+            (should (memq s2 sessions)))
+          ;; --get-session-for-project still returns one (the first registered)
+          (should (claude-code-ide-mcp--get-session-for-project pd))
+          ;; --get-session-for-key picks the exact session
+          (should (eq s2 (claude-code-ide-mcp--get-session-for-key
+                          (claude-code-ide-mcp-session-session-key s2)))))
+      (clrhash claude-code-ide-mcp--sessions))))
+
 ;; no-update-autoloads: t
 ;; autoload-compute-prefixes: nil
 ;; End:

@@ -306,6 +306,15 @@ a more stable viewing experience when working with multiple windows."
 (defvar claude-code-ide--last-accessed-buffer nil
   "The most recently accessed Claude Code buffer.")
 
+(defvar-local claude-code-ide--buffer-session-key nil
+  "Session key identifying which Claude Code instance owns this buffer.
+Set in each Claude terminal buffer at session creation; used by interactive
+commands to resolve which instance the user means when several instances
+exist in the same project.")
+
+(defvar claude-code-ide--session-id-counter 0
+  "Monotonic counter used to disambiguate session IDs generated in the same second.")
+
 ;;; Vterm Rendering Optimization
 
 (defvar-local claude-code-ide--vterm-render-queue nil
@@ -585,52 +594,148 @@ width has actually changed, working around the scrolling glitch."
 
 ;;; Helper Functions
 
-(defun claude-code-ide--default-buffer-name (directory)
-  "Generate default buffer name for DIRECTORY."
-  (format "*claude-code[%s]*"
-          (file-name-nondirectory (directory-file-name directory))))
+(defun claude-code-ide--default-buffer-name (session-key)
+  "Generate default buffer name for SESSION-KEY.
+SESSION-KEY may be either a plain working directory (first/only instance in
+that project — buffer name is byte-identical to the original single-instance
+naming) or a discriminated key of the form WORKING-DIR/#SUFFIX (additional
+instance — buffer name becomes *claude-code[project#suffix]*)."
+  (let* ((base (file-name-nondirectory (directory-file-name session-key)))
+         (parent (file-name-nondirectory
+                  (directory-file-name
+                   (or (file-name-directory (directory-file-name session-key))
+                       "")))))
+    (if (string-prefix-p "#" base)
+        (format "*claude-code[%s%s]*" parent base)
+      (format "*claude-code[%s]*" base))))
 
 (defun claude-code-ide--get-working-directory ()
-  "Get the current working directory (project root or current directory)."
+  "Get the current working directory (project root or current directory).
+This is the real on-disk cwd. It is distinct from a session key: multiple
+Claude instances can share one working directory but have distinct keys."
   (if-let ((project (project-current)))
       (expand-file-name (project-root project))
     (expand-file-name default-directory)))
 
-(defun claude-code-ide--get-buffer-name (&optional directory)
-  "Get the buffer name for the Claude Code session in DIRECTORY.
-If DIRECTORY is not provided, use the current working directory."
-  (funcall claude-code-ide-buffer-name-function
-           (or directory (claude-code-ide--get-working-directory))))
+(defun claude-code-ide--working-dir-of-key (session-key)
+  "Return the real working directory encoded in SESSION-KEY.
+Strips a trailing /#SUFFIX discriminator if present; otherwise returns
+SESSION-KEY unchanged (with a trailing slash added if missing)."
+  (let ((key (directory-file-name session-key)))
+    (if (string-match "\\`\\(.*\\)/#[^/]+\\'" key)
+        (file-name-as-directory (match-string 1 key))
+      (file-name-as-directory key))))
 
-(defun claude-code-ide--get-process (&optional directory)
-  "Get the Claude Code process for DIRECTORY or current working directory."
-  (gethash (or directory (claude-code-ide--get-working-directory))
+(defun claude-code-ide--keys-for-working-dir (working-dir)
+  "Return the list of session keys registered for WORKING-DIR."
+  (let ((wd (expand-file-name working-dir))
+        keys)
+    (maphash (lambda (key _process)
+               (when (string= (expand-file-name
+                               (claude-code-ide--working-dir-of-key key))
+                              wd)
+                 (push key keys)))
+             claude-code-ide--processes)
+    (nreverse keys)))
+
+(defun claude-code-ide--session-key-for-new (working-dir &optional label)
+  "Return a fresh session key for a new instance in WORKING-DIR.
+If LABEL is non-nil it is used as the discriminator (made unique if needed).
+Otherwise the smallest unused integer >= 2 is used. The first instance in a
+project gets the plain working directory as its key."
+  (let* ((wd (file-name-as-directory (expand-file-name working-dir)))
+         (existing (claude-code-ide--keys-for-working-dir wd))
+         (base (directory-file-name wd))
+         (taken (lambda (k) (member k existing))))
+    (cond
+     ((null existing) wd)
+     (label
+      (let ((cand (concat base "/#" label))
+            (n 2))
+        (while (funcall taken cand)
+          (setq cand (format "%s/#%s-%d" base label n))
+          (cl-incf n))
+        cand))
+     (t
+      (let ((n 2) cand)
+        (setq cand (format "%s/#%d" base n))
+        (while (funcall taken cand)
+          (cl-incf n)
+          (setq cand (format "%s/#%d" base n)))
+        cand)))))
+
+(defun claude-code-ide--resolve-instance-buffer (&optional action-desc noerror)
+  "Resolve which Claude session buffer an interactive command should target.
+
+If the current buffer IS a Claude session, return it. Otherwise look up the
+session keys registered for the current project: 0 → signal `user-error`
+(or return nil when NOERROR is non-nil), 1 → return its buffer silently,
+N → prompt with `completing-read` over the candidate buffers (defaulting
+to `claude-code-ide--last-accessed-buffer' when applicable).
+
+ACTION-DESC is a short string used in the prompt (e.g. \"send prompt to\")."
+  (cond
+   ((claude-code-ide--session-buffer-p (current-buffer)) (current-buffer))
+   (t
+    (let* ((wd (claude-code-ide--get-working-directory))
+           (keys (claude-code-ide--keys-for-working-dir wd)))
+      (pcase (length keys)
+        (0 (if noerror nil
+             (user-error "No Claude Code session for this project")))
+        (1 (or (get-buffer (claude-code-ide--get-buffer-name (car keys)))
+               (user-error "Claude Code buffer no longer exists")))
+        (_ (let* ((alist (mapcar (lambda (k)
+                                   (cons (claude-code-ide--get-buffer-name k) k))
+                                 keys))
+                  (default (and claude-code-ide--last-accessed-buffer
+                                (buffer-live-p claude-code-ide--last-accessed-buffer)
+                                (assoc (buffer-name claude-code-ide--last-accessed-buffer)
+                                       alist)
+                                (buffer-name claude-code-ide--last-accessed-buffer)))
+                  (choice (completing-read
+                           (format "Claude Code instance%s: "
+                                   (if action-desc
+                                       (concat " to " action-desc) ""))
+                           (mapcar #'car alist) nil t nil nil default)))
+             (or (get-buffer choice)
+                 (user-error "Claude Code buffer %s no longer exists" choice)))))))))
+
+(defun claude-code-ide--get-buffer-name (&optional session-key)
+  "Get the buffer name for the Claude Code session keyed by SESSION-KEY.
+If SESSION-KEY is not provided, use the current working directory (which is
+also the key of the first/only instance for that project)."
+  (funcall claude-code-ide-buffer-name-function
+           (or session-key (claude-code-ide--get-working-directory))))
+
+(defun claude-code-ide--get-process (&optional session-key)
+  "Get the Claude Code process for SESSION-KEY or current working directory."
+  (gethash (or session-key (claude-code-ide--get-working-directory))
            claude-code-ide--processes))
 
-(defun claude-code-ide--set-process (process &optional directory)
-  "Set the Claude Code PROCESS for DIRECTORY or current working directory."
+(defun claude-code-ide--set-process (process &optional session-key)
+  "Set the Claude Code PROCESS for SESSION-KEY or current working directory."
   ;; Check if this is the first session starting
   (when (and claude-code-ide-prevent-reflow-glitch
              (= (hash-table-count claude-code-ide--processes) 0))
     ;; Apply advice globally for the first session
     (advice-add (claude-code-ide--terminal-resize-handler)
                 :around #'claude-code-ide--terminal-reflow-filter))
-  (puthash (or directory (claude-code-ide--get-working-directory))
+  (puthash (or session-key (claude-code-ide--get-working-directory))
            process
            claude-code-ide--processes))
 
 (defun claude-code-ide--cleanup-dead-processes ()
   "Remove entries for dead processes from the process table."
-  (maphash (lambda (directory process)
+  (maphash (lambda (session-key process)
              (unless (process-live-p process)
-               (remhash directory claude-code-ide--processes)))
+               (remhash session-key claude-code-ide--processes)))
            claude-code-ide--processes))
 
 (defun claude-code-ide--cleanup-all-sessions ()
   "Clean up all active Claude Code sessions."
-  (maphash (lambda (directory process)
+  (maphash (lambda (session-key process)
              (when (process-live-p process)
-               (claude-code-ide--cleanup-on-exit directory)))
+               (claude-code-ide--cleanup-on-exit session-key)))
            claude-code-ide--processes))
 
 ;; Ensure cleanup on Emacs exit
@@ -687,14 +792,14 @@ If `claude-code-ide-focus-on-open' is non-nil, the window is selected."
 (defvar claude-code-ide--cleanup-in-progress nil
   "Flag to prevent recursive cleanup calls.")
 
-(defun claude-code-ide--cleanup-on-exit (directory)
-  "Clean up MCP server and process tracking when Claude exits for DIRECTORY."
+(defun claude-code-ide--cleanup-on-exit (session-key)
+  "Clean up MCP server and process tracking when Claude exits for SESSION-KEY."
   (unless claude-code-ide--cleanup-in-progress
     (setq claude-code-ide--cleanup-in-progress t)
     (unwind-protect
         (progn
           ;; Remove from process table
-          (remhash directory claude-code-ide--processes)
+          (remhash session-key claude-code-ide--processes)
           ;; Check if this was the last session
           (when (and claude-code-ide-prevent-reflow-glitch
                      (= (hash-table-count claude-code-ide--processes) 0))
@@ -706,23 +811,22 @@ If `claude-code-ide-focus-on-open' is non-nil, the window is selected."
                      claude-code-ide-vterm-anti-flicker
                      (= (hash-table-count claude-code-ide--processes) 0))
             (advice-remove 'vterm--filter #'claude-code-ide--vterm-smart-renderer))
-          ;; Stop MCP server for this project directory
-          (claude-code-ide-mcp-stop-session directory)
+          ;; Stop MCP server for this instance
+          (claude-code-ide-mcp-stop-session session-key)
           ;; Notify MCP tools server about session end with session ID
-          (let ((session-id (gethash directory claude-code-ide--session-ids)))
+          (let ((session-id (gethash session-key claude-code-ide--session-ids)))
             (claude-code-ide-mcp-server-session-ended session-id)
             ;; Clean up session ID mapping
             (when session-id
-              (remhash directory claude-code-ide--session-ids)))
+              (remhash session-key claude-code-ide--session-ids)))
           ;; Kill the vterm buffer if it exists
-          (let ((buffer-name (claude-code-ide--get-buffer-name directory)))
+          (let ((buffer-name (claude-code-ide--get-buffer-name session-key)))
             (when-let ((buffer (get-buffer buffer-name)))
               (when (buffer-live-p buffer)
                 (let ((kill-buffer-hook nil) ; Disable hooks to prevent recursion
                       (kill-buffer-query-functions nil)) ; Don't ask for confirmation
                   (kill-buffer buffer)))))
-          (claude-code-ide-debug "Cleaned up Claude Code session for %s"
-                                 (file-name-nondirectory (directory-file-name directory))))
+          (claude-code-ide-debug "Cleaned up Claude Code session %s" session-key))
       (setq claude-code-ide--cleanup-in-progress nil))))
 
 ;;; CLI Detection
@@ -742,10 +846,10 @@ If `claude-code-ide-focus-on-open' is non-nil, the window is selected."
 
 ;;; Commands
 
-(defun claude-code-ide--toggle-existing-window (existing-buffer working-dir)
-  "Toggle visibility of EXISTING-BUFFER window for WORKING-DIR.
+(defun claude-code-ide--toggle-existing-window (existing-buffer session-key)
+  "Toggle visibility of EXISTING-BUFFER window for instance SESSION-KEY.
 If the window is visible, it will be hidden.
-If the window is not visible, it will be shown in a side window."
+If the window is not visible, it will be shown via `display-buffer'."
   (let ((window (get-buffer-window existing-buffer)))
     (if window
         ;; Window is visible, hide it
@@ -758,7 +862,7 @@ If the window is not visible, it will be shown in a side window."
       (progn
         (claude-code-ide--display-buffer-in-side-window existing-buffer)
         ;; Update the original tab when showing the window
-        (when-let ((session (claude-code-ide-mcp--get-session-for-project working-dir)))
+        (when-let ((session (claude-code-ide-mcp--get-session-for-key session-key)))
           (when (fboundp 'tab-bar--current-tab)
             (setf (claude-code-ide-mcp-session-original-tab session) (tab-bar--current-tab))))
         (claude-code-ide-debug "Claude Code window shown")))))
@@ -939,10 +1043,15 @@ Signals an error if terminal fails to initialize."
      (t
       (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend)))))
 
-(defun claude-code-ide--start-session (&optional continue resume)
+(defun claude-code-ide--start-session (&optional continue resume new-instance label)
   "Start a Claude Code session for the current project.
 If CONTINUE is non-nil, start Claude with the -c (continue) flag.
 If RESUME is non-nil, start Claude with the -r (resume) flag.
+If NEW-INSTANCE is non-nil, always start a fresh independent instance
+even if one already exists for this project (its session key will be
+discriminated by LABEL, or an auto-numbered suffix when LABEL is nil).
+When NEW-INSTANCE is nil and an instance already exists in the project,
+the existing window is toggled — preserving single-instance UX.
 
 This function handles:
 - CLI availability checking
@@ -957,36 +1066,53 @@ This function handles:
   (claude-code-ide--cleanup-dead-processes)
 
   (let* ((working-dir (claude-code-ide--get-working-directory))
-         (buffer-name (claude-code-ide--get-buffer-name))
-         (existing-buffer (get-buffer buffer-name))
-         (existing-process (claude-code-ide--get-process working-dir)))
+         ;; Decide the session key. For NEW-INSTANCE we always mint a fresh
+         ;; key, with LABEL as the discriminator when provided. Otherwise we
+         ;; reuse the working-dir key (the first/only instance for the
+         ;; project) so the toggle-existing branch can detect it.
+         (session-key (if new-instance
+                          (claude-code-ide--session-key-for-new working-dir label)
+                        working-dir))
+         (buffer-name (claude-code-ide--get-buffer-name session-key))
+         (existing-buffer (and (not new-instance) (get-buffer buffer-name)))
+         (existing-process (and (not new-instance)
+                                (claude-code-ide--get-process session-key))))
 
     ;; If buffer exists and process is alive, toggle the window
     (if (and existing-buffer
              (buffer-live-p existing-buffer)
              existing-process)
-        (claude-code-ide--toggle-existing-window existing-buffer working-dir)
+        (claude-code-ide--toggle-existing-window existing-buffer session-key)
       ;; Ensure the selected terminal backend is available before starting MCP
       (claude-code-ide--terminal-ensure-backend)
       ;; Start MCP server with project directory
-      (let ((port nil)
-            (session-id (format "claude-%s-%s"
-                                (file-name-nondirectory (directory-file-name working-dir))
-                                (format-time-string "%Y%m%d-%H%M%S"))))
+      (let* ((port nil)
+             ;; Discriminator suffix that disambiguates session-ids generated
+             ;; in the same second (and labels the instance for log readers).
+             (key-suffix (let ((k (directory-file-name session-key)))
+                           (if (string-match "/#\\([^/]+\\)\\'" k)
+                               (match-string 1 k)
+                             nil)))
+             (session-id (format "claude-%s-%s-%d%s"
+                                 (file-name-nondirectory (directory-file-name working-dir))
+                                 (format-time-string "%Y%m%d-%H%M%S")
+                                 (cl-incf claude-code-ide--session-id-counter)
+                                 (if key-suffix (concat "-" key-suffix) ""))))
         (condition-case err
             (progn
-              ;; Start MCP server
-              (setq port (claude-code-ide-mcp-start working-dir))
-              ;; Create new terminal session
+              ;; Start MCP server (keyed by session-key, cwd = real working-dir)
+              (setq port (claude-code-ide-mcp-start session-key working-dir))
+              ;; Create new terminal session — terminal cwd MUST be the real
+              ;; working directory, not the (possibly synthetic) session key.
               (let* ((buffer-and-process (claude-code-ide--create-terminal-session
                                           buffer-name working-dir port continue resume session-id))
                      (buffer (car buffer-and-process))
                      (process (cdr buffer-and-process)))
                 ;; Notify MCP tools server about new session with session info
                 (claude-code-ide-mcp-server-session-started session-id working-dir buffer)
-                (claude-code-ide--set-process process working-dir)
+                (claude-code-ide--set-process process session-key)
                 ;; Store session ID for cleanup
-                (puthash working-dir session-id claude-code-ide--session-ids)
+                (puthash session-key session-id claude-code-ide--session-ids)
                 ;; Set up process sentinel to clean up when Claude exits
                 (set-process-sentinel process
                                       (lambda (_proc event)
@@ -1000,12 +1126,15 @@ This function handles:
                                                   (string-match "exited" event)
                                                   (string-match "killed" event)
                                                   (string-match "terminated" event))
-                                          (claude-code-ide--cleanup-on-exit working-dir))))
+                                          (claude-code-ide--cleanup-on-exit session-key))))
                 ;; Also add buffer kill hook as a backup
                 (with-current-buffer buffer
+                  ;; Stamp the buffer with its session key so interactive
+                  ;; commands invoked from inside it can resolve "this one".
+                  (setq-local claude-code-ide--buffer-session-key session-key)
                   (add-hook 'kill-buffer-hook
                             (lambda ()
-                              (claude-code-ide--cleanup-on-exit working-dir))
+                              (claude-code-ide--cleanup-on-exit session-key))
                             nil t)
                   ;; Set up terminal keybindings
                   (claude-code-ide--setup-terminal-keybindings)
@@ -1024,43 +1153,63 @@ This function handles:
                     (setq-local eat-kill-buffer-on-exit t))))
                 ;; Stabilization period for terminal layout initialization
                 (sleep-for claude-code-ide-terminal-initialization-delay)
-                ;; Display the buffer in a side window
+                ;; Display the buffer
                 (claude-code-ide--display-buffer-in-side-window buffer)
-                (claude-code-ide-log "Claude Code %sstarted in %s with MCP on port %d%s"
+                (claude-code-ide-log "Claude Code %sstarted in %s%s with MCP on port %d%s"
                                      (cond (continue "continued and ")
                                            (resume "resumed and ")
                                            (t ""))
                                      (file-name-nondirectory (directory-file-name working-dir))
+                                     (if key-suffix (format " (#%s)" key-suffix) "")
                                      port
                                      (if claude-code-ide-cli-debug " (debug mode enabled)" ""))))
           (error
            ;; Terminal session creation failed - clean up MCP server
            (when port
-             (claude-code-ide-mcp-stop-session working-dir))
+             (claude-code-ide-mcp-stop-session session-key))
            ;; Re-signal the error with improved message
            (signal (car err) (cdr err))))))))
 
 ;;;###autoload
-(defun claude-code-ide ()
-  "Run Claude Code in a terminal for the current project or directory."
-  (interactive)
-  (claude-code-ide--start-session))
+(defun claude-code-ide (&optional new-instance)
+  "Run Claude Code in a terminal for the current project or directory.
+With a prefix argument (NEW-INSTANCE), always start a fresh independent
+instance even if one already exists for this project; otherwise the
+existing window is toggled."
+  (interactive "P")
+  (claude-code-ide--start-session nil nil new-instance))
 
 ;;;###autoload
-(defun claude-code-ide-resume ()
+(defun claude-code-ide-resume (&optional new-instance)
   "Resume Claude Code in a terminal for the current project or directory.
 This starts Claude with the -r (resume) flag to continue the previous
-conversation."
-  (interactive)
-  (claude-code-ide--start-session nil t))
+conversation. With a prefix argument (NEW-INSTANCE), force a fresh
+parallel instance instead of toggling an existing one."
+  (interactive "P")
+  (claude-code-ide--start-session nil t new-instance))
 
 ;;;###autoload
-(defun claude-code-ide-continue ()
+(defun claude-code-ide-continue (&optional new-instance)
   "Continue the most recent Claude Code conversation in the current directory.
 This starts Claude with the -c (continue) flag to continue the most recent
-conversation in the current directory."
-  (interactive)
-  (claude-code-ide--start-session t))
+conversation in the current directory. With a prefix argument (NEW-INSTANCE),
+force a fresh parallel instance instead of toggling an existing one."
+  (interactive "P")
+  (claude-code-ide--start-session t nil new-instance))
+
+;;;###autoload
+(defun claude-code-ide-new (&optional label)
+  "Start a new independent Claude Code instance in the current project.
+Unlike `claude-code-ide', this always spins up a fresh instance even when
+one is already running for the project. With a prefix argument, prompt for
+a LABEL string used as the instance discriminator (so the buffer becomes
+`*claude-code[project#LABEL]*'); otherwise an integer suffix is appended."
+  (interactive
+   (list (when current-prefix-arg
+           (let ((s (string-trim
+                     (read-string "New Claude instance label: "))))
+             (and (not (string-empty-p s)) s)))))
+  (claude-code-ide--start-session nil nil t label))
 
 ;;;###autoload
 (defun claude-code-ide-check-status ()
@@ -1077,52 +1226,56 @@ conversation in the current directory."
 
 ;;;###autoload
 (defun claude-code-ide-stop ()
-  "Stop the Claude Code session for the current project or directory."
+  "Stop the Claude Code session for the current project or directory.
+If multiple instances exist in this project, prompts to choose one
+(unless invoked from inside a Claude buffer, in which case that one is
+stopped). When no session is running, just logs a message rather than
+signalling an error."
   (interactive)
-  (let* ((working-dir (claude-code-ide--get-working-directory))
-         (buffer-name (claude-code-ide--get-buffer-name)))
-    (if-let ((buffer (get-buffer buffer-name)))
-        (progn
-          ;; Kill the buffer (cleanup will be handled by hooks)
-          ;; The process sentinel will handle cleanup when the process dies
-          (kill-buffer buffer)
-          (claude-code-ide-log "Stopping Claude Code in %s..."
-                               (file-name-nondirectory (directory-file-name working-dir))))
-      (claude-code-ide-log "No Claude Code session is running in this directory"))))
+  (if-let ((buffer (claude-code-ide--resolve-instance-buffer "stop" t)))
+      (let ((bname (buffer-name buffer)))
+        ;; Kill the buffer; per-instance cleanup hooks handle the rest.
+        (kill-buffer buffer)
+        (claude-code-ide-log "Stopping %s..." bname))
+    (claude-code-ide-log "No Claude Code session is running in this directory")))
 
 
 ;;;###autoload
 (defun claude-code-ide-switch-to-buffer ()
-  "Switch to the Claude Code buffer for the current project.
-If the buffer is not visible, display it in the configured side window.
-If the buffer is already visible, switch focus to it."
+  "Switch to a Claude Code buffer in the current project.
+If the buffer is not visible, display it via `display-buffer'.
+If the buffer is already visible, switch focus to it. With multiple
+instances in the project, prompt for which one."
   (interactive)
-  (let ((buffer-name (claude-code-ide--get-buffer-name)))
-    (if-let ((buffer (get-buffer buffer-name)))
-        (if-let ((window (get-buffer-window buffer)))
-            ;; Buffer is visible, just focus it
-            (select-window window)
-          ;; Buffer exists but not visible, display it
-          (claude-code-ide--display-buffer-in-side-window buffer))
-      (user-error "No Claude Code session for this project.  Use M-x claude-code-ide to start one"))))
+  (let ((buffer (claude-code-ide--resolve-instance-buffer "switch to")))
+    (if-let ((window (get-buffer-window buffer)))
+        (select-window window)
+      (claude-code-ide--display-buffer-in-side-window buffer))))
 
 ;;;###autoload
 (defun claude-code-ide-list-sessions ()
-  "List all active Claude Code sessions and switch to selected one."
+  "List all active Claude Code sessions and switch to selected one.
+The completion candidates include the instance discriminator (when present)
+so that multiple instances in the same project are distinguishable."
   (interactive)
   (claude-code-ide--cleanup-dead-processes)
   (let ((sessions '()))
-    (maphash (lambda (directory _)
-               (push (cons (abbreviate-file-name directory)
-                           directory)
-                     sessions))
+    (maphash (lambda (session-key _)
+               (let* ((wd (claude-code-ide--working-dir-of-key session-key))
+                      (k (directory-file-name session-key))
+                      (suffix (and (string-match "/#\\([^/]+\\)\\'" k)
+                                   (match-string 1 k)))
+                      (label (if suffix
+                                 (format "%s  [#%s]" (abbreviate-file-name wd) suffix)
+                               (abbreviate-file-name wd))))
+                 (push (cons label session-key) sessions)))
              claude-code-ide--processes)
     (if sessions
         (let ((choice (completing-read "Switch to Claude Code session: "
                                        sessions nil t)))
           (when choice
-            (let* ((directory (alist-get choice sessions nil nil #'string=))
-                   (buffer-name (funcall claude-code-ide-buffer-name-function directory)))
+            (let* ((session-key (alist-get choice sessions nil nil #'string=))
+                   (buffer-name (funcall claude-code-ide-buffer-name-function session-key)))
               (if-let ((buffer (get-buffer buffer-name)))
                   (claude-code-ide--display-buffer-in-side-window buffer)
                 (user-error "Buffer for session %s no longer exists" choice)))))
@@ -1130,39 +1283,42 @@ If the buffer is already visible, switch focus to it."
 
 ;;;###autoload
 (defun claude-code-ide-insert-at-mentioned ()
-  "Insert selected text into Claude prompt."
+  "Insert selected text into Claude prompt.
+With multiple Claude instances in the project, the selection is forwarded
+to every connected instance — each gets its own at-mention."
   (interactive)
   (if-let* ((project-dir (claude-code-ide-mcp--get-buffer-project))
-            (session (claude-code-ide-mcp--get-session-for-project project-dir))
-            (client (claude-code-ide-mcp-session-client session)))
+            (sessions (claude-code-ide-mcp--sessions-for-project project-dir))
+            (connected (seq-filter #'claude-code-ide-mcp-session-client sessions)))
       (progn
         (claude-code-ide-mcp-send-at-mentioned)
-        (claude-code-ide-debug "Sent selection to Claude Code"))
+        (claude-code-ide-debug "Sent selection to %d Claude instance(s)"
+                               (length connected)))
     (user-error "Claude Code is not connected.  Please start Claude Code first")))
 
 ;;;###autoload
 (defun claude-code-ide-send-escape ()
-  "Send escape key to the Claude Code terminal buffer for the current project."
+  "Send escape key to a Claude Code terminal buffer.
+With multiple instances in the project, prompt for which one (unless
+invoked from inside a Claude buffer)."
   (interactive)
-  (let ((buffer-name (claude-code-ide--get-buffer-name)))
-    (if-let ((buffer (get-buffer buffer-name)))
-        (with-current-buffer buffer
-          (claude-code-ide--terminal-send-escape))
-      (user-error "No Claude Code session for this project"))))
+  (let ((buffer (claude-code-ide--resolve-instance-buffer "send escape to")))
+    (with-current-buffer buffer
+      (claude-code-ide--terminal-send-escape))))
 
 ;;;###autoload
 (defun claude-code-ide-insert-newline ()
-  "Send newline (backslash + return) to the Claude Code terminal buffer for the current project.
-This simulates typing backslash followed by Enter, which Claude Code interprets as a newline."
+  "Send newline (backslash + return) to a Claude Code terminal buffer.
+This simulates typing backslash followed by Enter, which Claude Code
+interprets as a newline. With multiple instances in the project, prompt
+for which one (unless invoked from inside a Claude buffer)."
   (interactive)
-  (let ((buffer-name (claude-code-ide--get-buffer-name)))
-    (if-let ((buffer (get-buffer buffer-name)))
-        (with-current-buffer buffer
-          (claude-code-ide--terminal-send-string "\\")
-          ;; Small delay to ensure prompt text is processed before sending return
-          (sit-for 0.1)
-          (claude-code-ide--terminal-send-return))
-      (user-error "No Claude Code session for this project"))))
+  (let ((buffer (claude-code-ide--resolve-instance-buffer "insert newline in")))
+    (with-current-buffer buffer
+      (claude-code-ide--terminal-send-string "\\")
+      ;; Small delay to ensure prompt text is processed before sending return
+      (sit-for 0.1)
+      (claude-code-ide--terminal-send-return))))
 
 ;;;###autoload
 (defun claude-code-ide-toggle-vterm-optimization ()
@@ -1179,32 +1335,34 @@ Use this to balance between visual smoothness and raw responsiveness."
 
 ;;;###autoload
 (defun claude-code-ide-send-prompt (&optional prompt)
-  "Send a prompt to the Claude Code terminal.
+  "Send a prompt to a Claude Code terminal.
 When called interactively, reads a prompt from the minibuffer.
-When called programmatically, sends the given PROMPT string."
+When called programmatically, sends the given PROMPT string. With multiple
+instances in the project, prompt for which one (unless invoked from inside
+a Claude buffer)."
   (interactive)
-  (let ((buffer-name (claude-code-ide--get-buffer-name)))
-    (if-let ((buffer (get-buffer buffer-name)))
-        (let ((prompt-to-send (or prompt (read-string "Claude prompt: "))))
-          (when (not (string-empty-p prompt-to-send))
-            (with-current-buffer buffer
-              (claude-code-ide--terminal-send-string prompt-to-send)
-              ;; Small delay to ensure prompt text is processed before sending return
-              (sit-for 0.1)
-              (claude-code-ide--terminal-send-return))
-            (claude-code-ide-debug "Sent prompt to Claude Code: %s" prompt-to-send)))
-      (user-error "No Claude Code session for this project"))))
+  (let ((buffer (claude-code-ide--resolve-instance-buffer "send prompt to")))
+    (let ((prompt-to-send (or prompt (read-string "Claude prompt: "))))
+      (when (not (string-empty-p prompt-to-send))
+        (with-current-buffer buffer
+          (claude-code-ide--terminal-send-string prompt-to-send)
+          ;; Small delay to ensure prompt text is processed before sending return
+          (sit-for 0.1)
+          (claude-code-ide--terminal-send-return))
+        (claude-code-ide-debug "Sent prompt to %s: %s"
+                               (buffer-name buffer) prompt-to-send)))))
 
 ;;;###autoload
 (defun claude-code-ide-toggle ()
-  "Toggle visibility of Claude Code window for the current project."
+  "Toggle visibility of a Claude Code window for the current project.
+With multiple instances, prompt for which one (unless invoked from inside
+a Claude buffer)."
   (interactive)
-  (let* ((working-dir (claude-code-ide--get-working-directory))
-         (buffer-name (claude-code-ide--get-buffer-name))
-         (buffer (get-buffer buffer-name)))
-    (if buffer
-        (claude-code-ide--toggle-existing-window buffer working-dir)
-      (user-error "No Claude Code session for this project"))))
+  (let* ((buffer (claude-code-ide--resolve-instance-buffer "toggle"))
+         (session-key (or (buffer-local-value
+                           'claude-code-ide--buffer-session-key buffer)
+                          (claude-code-ide--get-working-directory))))
+    (claude-code-ide--toggle-existing-window buffer session-key)))
 
 ;;;###autoload
 (defun claude-code-ide-toggle-recent ()
@@ -1214,14 +1372,14 @@ If no Claude windows are visible, show the most recently accessed one."
   (interactive)
   (let ((found-visible nil))
     ;; Check all sessions and close any visible windows
-    (maphash (lambda (directory _process)
-               (let* ((buffer-name (funcall claude-code-ide-buffer-name-function directory))
+    (maphash (lambda (session-key _process)
+               (let* ((buffer-name (funcall claude-code-ide-buffer-name-function session-key))
                       (buffer (get-buffer buffer-name)))
                  (when (and buffer
                             (buffer-live-p buffer)
                             (get-buffer-window buffer))
                    ;; Window is visible, use the toggle function to close it
-                   (claude-code-ide--toggle-existing-window buffer directory)
+                   (claude-code-ide--toggle-existing-window buffer session-key)
                    (setq found-visible t))))
              claude-code-ide--processes)
 

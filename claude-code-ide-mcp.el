@@ -92,8 +92,11 @@
 This avoids repeated project lookups on every cursor movement.")
 
 (defvar-local claude-code-ide-mcp--buffer-session-cache nil
-  "Cached MCP session for the current buffer.
-This avoids repeated session lookups on every cursor movement.")
+  "Cached list of MCP sessions for the current buffer's project.
+A buffer's project may host multiple parallel Claude instances; this caches
+all of them, so per-buffer notifications (selection, active-buffer) reach
+every instance. nil with `claude-code-ide-mcp--buffer-cache-valid' = t means
+\"no sessions for this project\" (negative cache).")
 
 (defvar-local claude-code-ide-mcp--buffer-cache-valid nil
   "Whether the buffer-local cache is valid.
@@ -110,7 +113,10 @@ Set to nil when cache needs to be invalidated.")
   server           ; WebSocket server instance
   client           ; Connected WebSocket client
   port             ; Server port
-  project-dir      ; Project directory
+  project-dir      ; Real project directory (cwd) — shared across instances
+  session-key      ; Unique session key (== project-dir for first instance,
+                   ; PROJECT-DIR/#SUFFIX for additional parallel instances).
+                   ; This is the hash key in `claude-code-ide-mcp--sessions'.
   deferred         ; Hash table of deferred responses
   ping-timer       ; Ping timer
   selection-timer  ; Selection tracking timer
@@ -137,19 +143,55 @@ Uses buffer-local cache to avoid repeated project lookups."
             claude-code-ide-mcp--buffer-cache-valid t)
       project-dir)))
 
-(defun claude-code-ide-mcp--get-session-for-project (project-dir)
-  "Get the MCP session for PROJECT-DIR.
-Returns the session structure if found, nil otherwise."
+(defun claude-code-ide-mcp--sessions-for-project (project-dir)
+  "Return the list of MCP sessions whose project-dir equals PROJECT-DIR.
+A single project may host multiple parallel sessions (one per Claude
+instance); this returns all of them, in registration order."
   (when project-dir
-    (gethash project-dir claude-code-ide-mcp--sessions)))
+    (let ((wanted (expand-file-name project-dir))
+          result)
+      (maphash (lambda (_key session)
+                 (when (string= (expand-file-name
+                                 (claude-code-ide-mcp-session-project-dir session))
+                                wanted)
+                   (push session result)))
+               claude-code-ide-mcp--sessions)
+      (nreverse result))))
+
+(defun claude-code-ide-mcp--get-session-for-project (project-dir)
+  "Get an MCP session for PROJECT-DIR.
+Returns the first registered session whose `project-dir' slot matches, or
+nil. Kept for backward compatibility with code that expects a single
+session per project; new code that may need to act on every parallel
+instance should use `claude-code-ide-mcp--sessions-for-project'."
+  (car (claude-code-ide-mcp--sessions-for-project project-dir)))
+
+(defun claude-code-ide-mcp--get-session-for-key (session-key)
+  "Get the MCP session registered under SESSION-KEY (a hash-table lookup)."
+  (when session-key
+    (gethash session-key claude-code-ide-mcp--sessions)))
 
 (defun claude-code-ide-mcp--get-current-session ()
-  "Get the MCP session for the current buffer's project.
-This is a convenience function that combines
+  "Get an MCP session for the current buffer's project.
+Returns the first session if multiple parallel instances exist in this
+project. This is a convenience function that combines
 `claude-code-ide-mcp--get-buffer-project' and
 `claude-code-ide-mcp--get-session-for-project'."
   (when-let ((project-dir (claude-code-ide-mcp--get-buffer-project)))
     (claude-code-ide-mcp--get-session-for-project project-dir)))
+
+(defun claude-code-ide-mcp--cached-sessions-for-buffer ()
+  "Return the list of MCP sessions for the current buffer's project.
+Uses the buffer-local cache when valid; refreshes it otherwise. Returns
+nil if the buffer is not in any project hosting a session."
+  (if claude-code-ide-mcp--buffer-cache-valid
+      claude-code-ide-mcp--buffer-session-cache
+    (let* ((project-dir (claude-code-ide-mcp--get-buffer-project))
+           (sessions (and project-dir
+                          (claude-code-ide-mcp--sessions-for-project project-dir))))
+      (setq claude-code-ide-mcp--buffer-session-cache sessions
+            claude-code-ide-mcp--buffer-cache-valid t)
+      sessions)))
 
 (defun claude-code-ide-mcp--find-session-by-websocket (ws)
   "Find the MCP session that owns the WebSocket WS.
@@ -230,29 +272,28 @@ Returns the session if found, nil otherwise."
               ,@(when data `((data . ,data)))))))
 
 (defun claude-code-ide-mcp--send-notification (method params)
-  "Send a JSON-RPC notification with METHOD and PARAMS to the current session."
-  ;; Try to use cached session first
-  (when-let* ((session (or (when (and claude-code-ide-mcp--buffer-cache-valid
-                                      claude-code-ide-mcp--buffer-session-cache)
-                             claude-code-ide-mcp--buffer-session-cache)
-                           (when-let* ((project-dir (claude-code-ide-mcp--get-buffer-project))
-                                       (found-session (claude-code-ide-mcp--get-session-for-project project-dir)))
-                             ;; Cache the session (only cache non-nil values)
-                             (when found-session
-                               (setq claude-code-ide-mcp--buffer-session-cache found-session
-                                     claude-code-ide-mcp--buffer-cache-valid t))
-                             found-session)))
-              (client (claude-code-ide-mcp-session-client session)))
-    (let ((message `((jsonrpc . "2.0")
-                     (method . ,method)
-                     (params . ,params))))
-      (claude-code-ide-debug "Sending notification: %s" (json-encode message))
-      (condition-case err
-          (progn
-            (websocket-send-text client (json-encode message))
-            (claude-code-ide-debug "Sent %s notification" method))
-        (error
-         (claude-code-ide-debug "Failed to send notification %s: %s" method err))))))
+  "Send a JSON-RPC notification with METHOD and PARAMS to every Claude
+instance in the current buffer's project. With multiple parallel instances,
+each connected client receives the notification."
+  (let ((sessions (claude-code-ide-mcp--cached-sessions-for-buffer))
+        (json nil))
+    (dolist (session sessions)
+      (when-let ((client (claude-code-ide-mcp-session-client session)))
+        (unless json
+          (setq json (json-encode `((jsonrpc . "2.0")
+                                    (method . ,method)
+                                    (params . ,params))))
+          (claude-code-ide-debug "Sending notification: %s" json))
+        (condition-case err
+            (progn
+              (websocket-send-text client json)
+              (claude-code-ide-debug "Sent %s notification to %s" method
+                                     (claude-code-ide-mcp-session-session-key session)))
+          (error
+           (claude-code-ide-debug "Failed to send notification %s to %s: %s"
+                                  method
+                                  (claude-code-ide-mcp-session-session-key session)
+                                  err)))))))
 
 (defun claude-code-ide-mcp--handle-initialize (id _params)
   "Handle the initialize request with ID."
@@ -683,36 +724,26 @@ This should be called when the buffer's context might have changed."
 ;;; Selection and Buffer Tracking
 
 (defun claude-code-ide-mcp--track-selection ()
-  "Track selection changes and notify Claude for the current buffer's project."
+  "Track selection changes and notify every Claude instance in this project.
+A single timer per project-buffer-change schedules one `--send-notification'
+broadcast — that primitive fans out to every connected client itself."
   ;; Early exit for non-file buffers
   (when (buffer-file-name)
-    ;; Try to use cached session first
-    (let ((session (if (and claude-code-ide-mcp--buffer-cache-valid
-                            claude-code-ide-mcp--buffer-session-cache)
-                       ;; Use cached session (only if non-nil)
-                       claude-code-ide-mcp--buffer-session-cache
-                     ;; No valid cache or cached nil, look up session
-                     (when-let* ((project-dir (claude-code-ide-mcp--get-buffer-project))
-                                 (found-session (claude-code-ide-mcp--get-session-for-project project-dir)))
-                       ;; Cache the session (only cache non-nil values)
-                       (setq claude-code-ide-mcp--buffer-session-cache found-session
-                             claude-code-ide-mcp--buffer-cache-valid t)
-                       found-session))))
-      ;; Only proceed if we have a session
-      (when session
-        ;; Cancel any existing timer for this session
-        (when-let ((timer (claude-code-ide-mcp-session-selection-timer session)))
-          (cancel-timer timer))
-        ;; Set new timer for this session
-        (let ((project-dir (claude-code-ide-mcp-session-project-dir session))
-              (current-buffer (current-buffer)))
-          (setf (claude-code-ide-mcp-session-selection-timer session)
-                (run-with-timer claude-code-ide-mcp-selection-delay nil
-                                (lambda ()
-                                  ;; Make sure we're in the right buffer context when timer fires
-                                  (when (buffer-live-p current-buffer)
-                                    (with-current-buffer current-buffer
-                                      (claude-code-ide-mcp--send-selection-for-project project-dir)))))))))))
+    (when-let* ((sessions (claude-code-ide-mcp--cached-sessions-for-buffer))
+                (primary (car sessions))
+                (project-dir (claude-code-ide-mcp-session-project-dir primary)))
+      ;; Cancel any existing timer (stored on the primary session so we have
+      ;; one place to look — every session in this project shares the same
+      ;; buffer context, so coordinating off one is sufficient).
+      (when-let ((timer (claude-code-ide-mcp-session-selection-timer primary)))
+        (cancel-timer timer))
+      (let ((current-buffer (current-buffer)))
+        (setf (claude-code-ide-mcp-session-selection-timer primary)
+              (run-with-timer claude-code-ide-mcp-selection-delay nil
+                              (lambda ()
+                                (when (buffer-live-p current-buffer)
+                                  (with-current-buffer current-buffer
+                                    (claude-code-ide-mcp--send-selection-for-project project-dir))))))))))
 
 (defun claude-code-ide-mcp--get-current-selection ()
   "Build the current selection payload for the selection_changed notification.
@@ -748,104 +779,100 @@ the CLI's SelectionChangedSchema."
                                 (character . ,cursor-col))))))))))
 
 (defun claude-code-ide-mcp--send-selection-for-project (project-dir)
-  "Send current selection to Claude for PROJECT-DIR."
-  (when-let ((session (claude-code-ide-mcp--get-session-for-project project-dir)))
-    ;; Clear the timer in the session
-    (setf (claude-code-ide-mcp-session-selection-timer session) nil)
-
+  "Broadcast current selection to every Claude instance in PROJECT-DIR.
+Change detection uses the first session's `last-selection' slot as the
+canonical per-buffer state — all instances in the project share the same
+buffer view, so one detection is enough."
+  (when-let* ((sessions (claude-code-ide-mcp--sessions-for-project project-dir))
+              (primary (car sessions)))
+    ;; Clear the timer (stored on the primary session by --track-selection)
+    (setf (claude-code-ide-mcp-session-selection-timer primary) nil)
     (let ((file-path (buffer-file-name)))
-      ;; Only process if we have a client and a file-backed buffer
-      (when (and (claude-code-ide-mcp-session-client session)
-                 file-path)
-        ;; Check if file is within project
-        (let ((file-in-project (string-prefix-p (expand-file-name project-dir)
-                                                (expand-file-name file-path))))
-          (if file-in-project
-              ;; File is in project - check cursor/selection changes
-              (let* ((cursor-pos (point))
-                     (current-state (if (use-region-p)
-                                        (list cursor-pos (region-beginning) (region-end))
-                                      (list cursor-pos cursor-pos cursor-pos)))
-                     (last-state (claude-code-ide-mcp-session-last-selection session))
-                     (state-changed (not (equal current-state last-state))))
-                ;; Send notification if cursor or selection changed
-                (when state-changed
-                  (setf (claude-code-ide-mcp-session-last-selection session) current-state)
-                  (let ((selection (claude-code-ide-mcp--get-current-selection)))
-                    (claude-code-ide-mcp--send-notification "selection_changed" selection))))
-            ;; File outside project - reset selection state
-            (setf (claude-code-ide-mcp-session-last-selection session) nil))))
-      ;; Reset selection state for non-file buffers
-      (unless file-path
-        (setf (claude-code-ide-mcp-session-last-selection session) nil)))))
+      (cond
+       ((not file-path)
+        ;; Non-file buffer - reset selection state on every session
+        (dolist (s sessions)
+          (setf (claude-code-ide-mcp-session-last-selection s) nil)))
+       ((not (string-prefix-p (expand-file-name project-dir)
+                              (expand-file-name file-path)))
+        ;; File outside project - reset selection state on every session
+        (dolist (s sessions)
+          (setf (claude-code-ide-mcp-session-last-selection s) nil)))
+       (t
+        ;; File is in project - check for state change, broadcast on change
+        (let* ((cursor-pos (point))
+               (current-state (if (use-region-p)
+                                  (list cursor-pos (region-beginning) (region-end))
+                                (list cursor-pos cursor-pos cursor-pos)))
+               (last-state (claude-code-ide-mcp-session-last-selection primary))
+               (state-changed (not (equal current-state last-state))))
+          (when state-changed
+            ;; Update last-state on every session for consistency
+            (dolist (s sessions)
+              (setf (claude-code-ide-mcp-session-last-selection s) current-state))
+            (let ((selection (claude-code-ide-mcp--get-current-selection)))
+              (claude-code-ide-mcp--send-notification "selection_changed" selection)))))))))
 
 (defun claude-code-ide-mcp--send-selection ()
-  "Send current selection to Claude."
-  ;; Try to use cached session first to avoid redundant project lookups
-  (let ((session (if (and claude-code-ide-mcp--buffer-cache-valid
-                          claude-code-ide-mcp--buffer-session-cache)
-                     ;; Use cached session (only if non-nil)
-                     claude-code-ide-mcp--buffer-session-cache
-                   ;; No valid cache or cached nil, look up session
-                   (when-let* ((project-dir (claude-code-ide-mcp--get-buffer-project))
-                               (found-session (claude-code-ide-mcp--get-session-for-project project-dir)))
-                     ;; Cache the session (only cache non-nil values)
-                     (setq claude-code-ide-mcp--buffer-session-cache found-session
-                           claude-code-ide-mcp--buffer-cache-valid t)
-                     found-session))))
-    (when session
-      (let ((project-dir (claude-code-ide-mcp-session-project-dir session)))
-        (claude-code-ide-mcp--send-selection-for-project project-dir)))))
+  "Send current selection to every Claude instance in this buffer's project."
+  (when-let* ((sessions (claude-code-ide-mcp--cached-sessions-for-buffer))
+              (primary (car sessions))
+              (project-dir (claude-code-ide-mcp-session-project-dir primary)))
+    (claude-code-ide-mcp--send-selection-for-project project-dir)))
 
 (defun claude-code-ide-mcp--track-active-buffer ()
-  "Track active buffer changes and notify Claude for the current buffer's project."
+  "Track active buffer changes and notify every Claude instance in this project."
   (let ((current-buffer (current-buffer))
         (file-path (buffer-file-name)))
     ;; Early exit for non-file buffers
     (when file-path
-      ;; Try to use cached session first
-      (let ((session (if (and claude-code-ide-mcp--buffer-cache-valid
-                              claude-code-ide-mcp--buffer-session-cache)
-                         ;; Use cached session (only if non-nil)
-                         claude-code-ide-mcp--buffer-session-cache
-                       ;; No valid cache or cached nil, look up session
-                       (when-let* ((project-dir (claude-code-ide-mcp--get-buffer-project))
-                                   (found-session (claude-code-ide-mcp--get-session-for-project project-dir)))
-                         ;; Cache the session (only cache non-nil values)
-                         (setq claude-code-ide-mcp--buffer-session-cache found-session
-                               claude-code-ide-mcp--buffer-cache-valid t)
-                         found-session))))
-        ;; Only proceed if we have a session with a client
-        (when (and session (claude-code-ide-mcp-session-client session))
-          (let ((project-dir (claude-code-ide-mcp-session-project-dir session)))
-            ;; Check if this is a different buffer than last tracked in the session
-            ;; and that the file is within the project directory
-            (when (and (not (eq current-buffer (claude-code-ide-mcp-session-last-buffer session)))
-                       (string-prefix-p (expand-file-name project-dir)
-                                        (expand-file-name file-path)))
-              (setf (claude-code-ide-mcp-session-last-buffer session) current-buffer)
-              ;; Update MCP tools server's last active buffer
-              (when-let ((session-id (gethash project-dir claude-code-ide--session-ids)))
-                (claude-code-ide-mcp-server-update-last-active-buffer session-id current-buffer)))))))))
+      (let ((sessions (claude-code-ide-mcp--cached-sessions-for-buffer)))
+        (dolist (session sessions)
+          (when (claude-code-ide-mcp-session-client session)
+            (let ((project-dir (claude-code-ide-mcp-session-project-dir session))
+                  (session-key (claude-code-ide-mcp-session-session-key session)))
+              ;; Check if this is a different buffer than last tracked in this
+              ;; session and that the file is within the project directory.
+              (when (and (not (eq current-buffer
+                                  (claude-code-ide-mcp-session-last-buffer session)))
+                         (string-prefix-p (expand-file-name project-dir)
+                                          (expand-file-name file-path)))
+                (setf (claude-code-ide-mcp-session-last-buffer session) current-buffer)
+                ;; Update MCP tools server's last active buffer for this instance
+                (when-let ((session-id (gethash session-key
+                                                claude-code-ide--session-ids)))
+                  (claude-code-ide-mcp-server-update-last-active-buffer
+                   session-id current-buffer))))))))))
 
 ;;; Public API
 
-(defun claude-code-ide-mcp-start (&optional project-directory)
-  "Start the MCP server for PROJECT-DIRECTORY."
+(defun claude-code-ide-mcp-start (&optional session-key project-directory)
+  "Start an MCP server for SESSION-KEY (cwd = PROJECT-DIRECTORY).
+SESSION-KEY identifies this instance uniquely — distinct keys give distinct
+servers/ports even when PROJECT-DIRECTORY is shared. If SESSION-KEY is nil
+it defaults to PROJECT-DIRECTORY (single-instance behaviour). If a session
+is already registered under SESSION-KEY its port is returned and no new
+server is created."
   (claude-code-ide-debug "=== Starting MCP server ===")
 
-  (let* ((project-dir (expand-file-name (or project-directory default-directory)))
-         (existing-session (gethash project-dir claude-code-ide-mcp--sessions)))
+  ;; Single-argument compatibility: old callers (and the test suite) call
+  ;; `(claude-code-ide-mcp-start PROJECT-DIR)`. Treat SESSION-KEY as the
+  ;; project directory when PROJECT-DIRECTORY is omitted.
+  (let* ((project-dir (expand-file-name
+                       (or project-directory session-key default-directory)))
+         (key (or session-key project-dir))
+         (existing-session (gethash key claude-code-ide-mcp--sessions)))
 
-    ;; If there's an existing session for this project, return its port
+    ;; If there's an existing session under this key, return its port
     (if existing-session
         (progn
-          (claude-code-ide-debug "Reusing existing session for %s" project-dir)
+          (claude-code-ide-debug "Reusing existing session for %s" key)
           (claude-code-ide-mcp-session-port existing-session))
 
       ;; Create new session
       (let* ((session (make-claude-code-ide-mcp-session
                        :project-dir project-dir
+                       :session-key key
                        :deferred (make-hash-table :test 'equal)
                        :active-diffs (make-hash-table :test 'equal)
                        :original-tab (when (fboundp 'tab-bar--current-tab)
@@ -859,11 +886,20 @@ the CLI's SelectionChangedSchema."
               (claude-code-ide-mcp-session-server session) server)
 
         ;; Store session
-        (puthash project-dir session claude-code-ide-mcp--sessions)
+        (puthash key session claude-code-ide-mcp--sessions)
 
         (claude-code-ide-debug "Project directory: %s" project-dir)
+        (claude-code-ide-debug "Session key: %s" key)
         (claude-code-ide-debug "Creating lockfile for port %d" port)
         (claude-code-ide-mcp--create-lockfile port project-dir)
+
+        ;; Invalidate per-buffer session caches for this project so the
+        ;; new session shows up in trackers immediately.
+        (dolist (buffer (buffer-list))
+          (with-current-buffer buffer
+            (when (and claude-code-ide-mcp--buffer-project-cache
+                       (string= claude-code-ide-mcp--buffer-project-cache project-dir))
+              (claude-code-ide-mcp--invalidate-buffer-cache))))
 
         ;; Set up hooks for selection and buffer tracking
         (add-hook 'post-command-hook #'claude-code-ide-mcp--track-selection)
@@ -874,59 +910,65 @@ the CLI's SelectionChangedSchema."
                                (file-name-nondirectory (directory-file-name project-dir)))
         port))))
 
-(defun claude-code-ide-mcp-stop-session (project-dir)
-  "Stop the MCP session for PROJECT-DIR."
-  (when-let ((session (gethash project-dir claude-code-ide-mcp--sessions)))
-    (claude-code-ide-debug "Stopping MCP session for %s" project-dir)
+(defun claude-code-ide-mcp-stop-session (session-key)
+  "Stop the MCP session registered under SESSION-KEY."
+  (when-let ((session (gethash session-key claude-code-ide-mcp--sessions)))
+    (let ((project-dir (claude-code-ide-mcp-session-project-dir session)))
+      (claude-code-ide-debug "Stopping MCP session %s" session-key)
 
-    ;; Close server and client
-    (when-let ((server (claude-code-ide-mcp-session-server session)))
-      (websocket-server-close server))
+      ;; Close server and client
+      (when-let ((server (claude-code-ide-mcp-session-server session)))
+        (websocket-server-close server))
 
-    ;; Stop timers
-    (when-let ((ping-timer (claude-code-ide-mcp-session-ping-timer session)))
-      (cancel-timer ping-timer))
-    (when-let ((sel-timer (claude-code-ide-mcp-session-selection-timer session)))
-      (cancel-timer sel-timer))
+      ;; Stop timers
+      (when-let ((ping-timer (claude-code-ide-mcp-session-ping-timer session)))
+        (cancel-timer ping-timer))
+      (when-let ((sel-timer (claude-code-ide-mcp-session-selection-timer session)))
+        (cancel-timer sel-timer))
 
-    ;; Remove lockfile
-    (when-let ((port (claude-code-ide-mcp-session-port session)))
-      (claude-code-ide-debug "Removing lockfile for port %d" port)
-      (claude-code-ide-mcp--remove-lockfile port))
+      ;; Remove lockfile (only when no other session is still using this port —
+      ;; in practice each session gets its own free port so this is safe).
+      (when-let ((port (claude-code-ide-mcp-session-port session)))
+        (claude-code-ide-debug "Removing lockfile for port %d" port)
+        (claude-code-ide-mcp--remove-lockfile port))
 
-    ;; Remove session from registry
-    (remhash project-dir claude-code-ide-mcp--sessions)
+      ;; Remove session from registry
+      (remhash session-key claude-code-ide-mcp--sessions)
 
-    ;; Invalidate cache in all buffers that belong to this project
-    (dolist (buffer (buffer-list))
-      (with-current-buffer buffer
-        (when (and claude-code-ide-mcp--buffer-project-cache
-                   (string= claude-code-ide-mcp--buffer-project-cache project-dir))
-          (claude-code-ide-mcp--invalidate-buffer-cache))))
+      ;; Invalidate cache in all buffers that belong to this project so the
+      ;; remaining sessions list refreshes.
+      (dolist (buffer (buffer-list))
+        (with-current-buffer buffer
+          (when (and claude-code-ide-mcp--buffer-project-cache
+                     (string= claude-code-ide-mcp--buffer-project-cache project-dir))
+            (claude-code-ide-mcp--invalidate-buffer-cache))))
 
-    ;; Remove hooks if no more sessions
-    (when (= 0 (hash-table-count claude-code-ide-mcp--sessions))
-      (remove-hook 'post-command-hook #'claude-code-ide-mcp--track-selection)
-      (remove-hook 'post-command-hook #'claude-code-ide-mcp--track-active-buffer))
+      ;; Remove hooks if no more sessions
+      (when (= 0 (hash-table-count claude-code-ide-mcp--sessions))
+        (remove-hook 'post-command-hook #'claude-code-ide-mcp--track-selection)
+        (remove-hook 'post-command-hook #'claude-code-ide-mcp--track-active-buffer))
 
-    (claude-code-ide-debug "MCP server stopped for %s"
-                           (file-name-nondirectory (directory-file-name project-dir)))))
+      (claude-code-ide-debug "MCP server stopped for %s" session-key))))
 
 (defun claude-code-ide-mcp-stop ()
-  "Stop the MCP server for the current project or directory."
+  "Stop MCP servers. If the current buffer is in a project hosting Claude
+instances, stop every one of them; otherwise stop every active session."
   (claude-code-ide-debug "Stopping MCP server...")
-
-  ;; Try to determine which session to stop
   (let ((project-dir (claude-code-ide-mcp--get-buffer-project)))
-
-    (if project-dir
-        (claude-code-ide-mcp-stop-session project-dir)
-      ;; No specific project - stop all sessions (backward compatibility)
-      (let ((sessions (hash-table-keys claude-code-ide-mcp--sessions)))
+    (cond
+     (project-dir
+      (let ((sessions (claude-code-ide-mcp--sessions-for-project project-dir)))
         (if sessions
-            (dolist (dir sessions)
-              (claude-code-ide-mcp-stop-session dir))
-          (claude-code-ide-debug "No MCP servers running"))))))
+            (dolist (s sessions)
+              (claude-code-ide-mcp-stop-session
+               (claude-code-ide-mcp-session-session-key s)))
+          (claude-code-ide-debug "No MCP servers running for %s" project-dir))))
+     (t
+      (let ((keys (hash-table-keys claude-code-ide-mcp--sessions)))
+        (if keys
+            (dolist (k keys)
+              (claude-code-ide-mcp-stop-session k))
+          (claude-code-ide-debug "No MCP servers running")))))))
 
 (defun claude-code-ide-mcp-send-at-mentioned ()
   "Send at-mentioned notification.
@@ -977,10 +1019,10 @@ responses."
 
 (defun claude-code-ide-mcp--cleanup ()
   "Cleanup all MCP sessions on Emacs exit."
-  ;; Stop all sessions
-  (maphash (lambda (project-dir _session)
-             (claude-code-ide-mcp-stop-session project-dir))
-           claude-code-ide-mcp--sessions))
+  ;; Stop all sessions (iterate over a copy of the keys: stop-session mutates
+  ;; the hash table).
+  (dolist (key (hash-table-keys claude-code-ide-mcp--sessions))
+    (claude-code-ide-mcp-stop-session key)))
 
 (add-hook 'kill-emacs-hook #'claude-code-ide-mcp--cleanup)
 
